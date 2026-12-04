@@ -30,6 +30,7 @@ final class MCPHandlerTests: XCTestCase {
         let result = try XCTUnwrap(response["result"] as? [String: Any])
         XCTAssertEqual(result["protocolVersion"] as? String, "2025-06-18")
         XCTAssertNotNil((result["capabilities"] as? [String: Any])?["tools"])
+        XCTAssertEqual((result["serverInfo"] as? [String: Any])?["version"] as? String, "0.1.1")
     }
 
     func testInitializeFallsBackToLatestForUnknownVersion() throws {
