@@ -48,7 +48,7 @@ extension Double: TweakValue {
     }
 }
 
-public protocol TweakNumeric: Comparable {
+public protocol TweakNumeric: Comparable, CustomStringConvertible {
     var asDouble: Double { get }
     static func fromDouble(_ value: Double) -> Self?
 }
