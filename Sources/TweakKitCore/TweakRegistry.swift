@@ -1,17 +1,29 @@
 import Foundation
 
-public typealias TweakEventHandler = (TweakEvent) -> Void
+public typealias TweakEventHandler = @Sendable (TweakEvent) -> Void
 
-public final class TweakRegistry {
+public final class TweakRegistry: @unchecked Sendable {
     public static let shared = TweakRegistry()
+
+    private struct Observer {
+        let queue: DispatchQueue
+        let handler: TweakEventHandler
+    }
 
     private let queue = DispatchQueue(label: "TweakKit.Registry")
     private var tweaks: [TweakKey: AnyTweakable] = [:]
-    private var observers: [UUID: TweakEventHandler] = [:]
+    private var observers: [UUID: Observer] = [:]
     private let historyCapacity = 100
+    private var storedLastTweak: TweakEvent?
+    private var storedHistory: [TweakEvent] = []
 
-    public private(set) var lastTweak: TweakEvent?
-    public private(set) var history: [TweakEvent] = []
+    public var lastTweak: TweakEvent? {
+        queue.sync { storedLastTweak }
+    }
+
+    public var history: [TweakEvent] {
+        queue.sync { storedHistory }
+    }
 
     private init() {}
 
@@ -88,10 +100,22 @@ public final class TweakRegistry {
         return filtered.sorted { $0.key < $1.key }
     }
 
-    public func addObserver(_ handler: @escaping TweakEventHandler) -> UUID {
+    public func addObserver(_ handler: @escaping @MainActor @Sendable (TweakEvent) -> Void) -> UUID {
         let id = UUID()
         queue.sync {
-            observers[id] = handler
+            observers[id] = Observer(queue: .main, handler: { event in
+                Task { @MainActor in
+                    handler(event)
+                }
+            })
+        }
+        return id
+    }
+
+    public func addObserver(queue observerQueue: DispatchQueue, _ handler: @escaping TweakEventHandler) -> UUID {
+        let id = UUID()
+        queue.sync {
+            observers[id] = Observer(queue: observerQueue, handler: handler)
         }
         return id
     }
@@ -103,14 +127,18 @@ public final class TweakRegistry {
     }
 
     func record(_ event: TweakEvent) {
-        let handlers: [TweakEventHandler] = queue.sync {
-            lastTweak = event
-            history.append(event)
-            if history.count > historyCapacity {
-                history.removeFirst(history.count - historyCapacity)
+        let registeredObservers: [Observer] = queue.sync {
+            storedLastTweak = event
+            storedHistory.append(event)
+            if storedHistory.count > historyCapacity {
+                storedHistory.removeFirst(storedHistory.count - historyCapacity)
             }
             return Array(observers.values)
         }
-        handlers.forEach { $0(event) }
+        registeredObservers.forEach { observer in
+            observer.queue.async {
+                observer.handler(event)
+            }
+        }
     }
 }

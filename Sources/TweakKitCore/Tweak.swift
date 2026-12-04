@@ -2,6 +2,13 @@ import Foundation
 
 public protocol TweakValue: CustomStringConvertible {
     static func parse(_ value: String) -> Self?
+    static func validate(_ value: Self, constraints: TweakConstraints<Self>) -> TweakError?
+}
+
+public extension TweakValue {
+    static func validate(_ value: Self, constraints: TweakConstraints<Self>) -> TweakError? {
+        nil
+    }
 }
 
 extension TweakValue where Self: LosslessStringConvertible {
@@ -29,9 +36,17 @@ extension Bool: TweakValue {
     }
 }
 
-extension Int: TweakValue {}
+extension Int: TweakValue {
+    public static func validate(_ value: Int, constraints: TweakConstraints<Int>) -> TweakError? {
+        validateNumeric(value, constraints: constraints)
+    }
+}
 
-extension Double: TweakValue {}
+extension Double: TweakValue {
+    public static func validate(_ value: Double, constraints: TweakConstraints<Double>) -> TweakError? {
+        validateNumeric(value, constraints: constraints)
+    }
+}
 
 public protocol TweakNumeric: Comparable {
     var asDouble: Double { get }
@@ -87,17 +102,20 @@ public enum TweakError: Error, CustomStringConvertible {
     }
 }
 
-public final class Tweak<T: TweakValue>: AnyTweakable {
+public final class Tweak<T: TweakValue>: AnyTweakable, @unchecked Sendable {
     public let key: TweakKey
     public let defaultValue: T
     public let constraints: TweakConstraints<T>?
     public let typeName: String
 
     private let registry: TweakRegistry
+    private let lock = NSLock()
     private var overrideValue: T?
 
     public var currentValue: T {
-        overrideValue ?? defaultValue
+        lock.lock()
+        defer { lock.unlock() }
+        return overrideValue ?? defaultValue
     }
 
     public var defaultValueString: String {
@@ -136,21 +154,16 @@ public final class Tweak<T: TweakValue>: AnyTweakable {
 
     @discardableResult
     public func set(_ value: T, source: TweakEventSource = .code) -> Result<Void, Error> {
-        let oldValueString = currentValueString
-        let result = validate(value)
-        switch result {
-        case .success:
-            overrideValue = value
-        case .failure:
-            return result
+        if let error = validate(value) {
+            return .failure(error)
         }
+        let (oldValue, newValue) = replaceOverride(with: value)
 
-        let newValueString = currentValueString
-        if oldValueString != newValueString {
+        if oldValue.description != newValue.description {
             let event = TweakEvent(
                 key: key,
-                oldValueString: oldValueString,
-                newValueString: newValueString,
+                oldValueString: oldValue.description,
+                newValueString: newValue.description,
                 source: source
             )
             registry.record(event)
@@ -159,16 +172,13 @@ public final class Tweak<T: TweakValue>: AnyTweakable {
     }
 
     public func reset(source: TweakEventSource = .code) -> Bool {
-        guard overrideValue != nil else {
+        guard let (oldValue, newValue) = clearOverride() else {
             return false
         }
-        let oldValueString = currentValueString
-        overrideValue = nil
-        let newValueString = currentValueString
         let event = TweakEvent(
             key: key,
-            oldValueString: oldValueString,
-            newValueString: newValueString,
+            oldValueString: oldValue.description,
+            newValueString: newValue.description,
             source: source
         )
         registry.record(event)
@@ -179,71 +189,64 @@ public final class Tweak<T: TweakValue>: AnyTweakable {
         guard let parsed = T.parse(valueString) else {
             return .failure(TweakError.invalidValue(valueString))
         }
-        let result = validate(parsed)
-        switch result {
-        case .success:
-            overrideValue = parsed
-            return .success(())
-        case .failure:
-            return result
+        if let error = validate(parsed) {
+            return .failure(error)
         }
+        _ = replaceOverride(with: parsed)
+        return .success(())
     }
 
     public func reset() -> Bool {
-        guard overrideValue != nil else {
-            return false
+        clearOverride() != nil
+    }
+
+    private func validate(_ value: T) -> TweakError? {
+        guard let constraints else {
+            return nil
+        }
+        return T.validate(value, constraints: constraints)
+    }
+
+    private func replaceOverride(with value: T?) -> (T, T) {
+        lock.lock()
+        defer { lock.unlock() }
+        let oldValue = overrideValue ?? defaultValue
+        overrideValue = value
+        let newValue = overrideValue ?? defaultValue
+        return (oldValue, newValue)
+    }
+
+    private func clearOverride() -> (T, T)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let oldValue = overrideValue else {
+            return nil
         }
         overrideValue = nil
-        return true
-    }
-
-    private func validate(_ value: T) -> Result<Void, Error> {
-        guard let constraints else {
-            return .success(())
-        }
-        if let rangeResult = validateRangeIfPossible(constraints, value), case .failure = rangeResult {
-            return rangeResult
-        }
-        if let stepResult = validateStepIfPossible(constraints, value), case .failure = stepResult {
-            return stepResult
-        }
-        return .success(())
-    }
-
-    private func validateRangeIfPossible(_ constraints: TweakConstraints<T>, _ value: T) -> Result<Void, Error>? {
-        nil
-    }
-
-    private func validateStepIfPossible(_ constraints: TweakConstraints<T>, _ value: T) -> Result<Void, Error>? {
-        nil
+        return (oldValue, defaultValue)
     }
 }
 
-private extension Tweak where T: Comparable {
-    func validateRangeIfPossible(_ constraints: TweakConstraints<T>, _ value: T) -> Result<Void, Error>? {
-        if let min = constraints.min, value < min {
-            return .failure(TweakError.outOfRange(min: min.description, max: constraints.max?.description))
-        }
-        if let max = constraints.max, value > max {
-            return .failure(TweakError.outOfRange(min: constraints.min?.description, max: max.description))
-        }
-        return .success(())
+private func validateNumeric<T: TweakNumeric>(
+    _ value: T,
+    constraints: TweakConstraints<T>
+) -> TweakError? {
+    if let min = constraints.min, value < min {
+        return .outOfRange(min: min.description, max: constraints.max?.description)
     }
-}
-
-private extension Tweak where T: TweakNumeric {
-    func validateStepIfPossible(_ constraints: TweakConstraints<T>, _ value: T) -> Result<Void, Error>? {
-        guard let step = constraints.step else {
-            return .success(())
-        }
-        let base = constraints.min?.asDouble ?? 0
-        let delta = value.asDouble - base
-        let remainder = delta.truncatingRemainder(dividingBy: step.asDouble)
-        let epsilon = 0.000_000_1
-        let isAligned = abs(remainder) < epsilon || abs(remainder - step.asDouble) < epsilon
-        if isAligned {
-            return .success(())
-        }
-        return .failure(TweakError.stepMismatch(step: step.description))
+    if let max = constraints.max, value > max {
+        return .outOfRange(min: constraints.min?.description, max: max.description)
     }
+    guard let step = constraints.step else {
+        return nil
+    }
+    let base = constraints.min?.asDouble ?? 0
+    let delta = value.asDouble - base
+    let remainder = delta.truncatingRemainder(dividingBy: step.asDouble)
+    let epsilon = 0.000_000_1
+    let isAligned = abs(remainder) < epsilon || abs(remainder - step.asDouble) < epsilon
+    if isAligned {
+        return nil
+    }
+    return .stepMismatch(step: step.description)
 }

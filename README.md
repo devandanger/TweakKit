@@ -39,6 +39,8 @@ let id = TweakRegistry.shared.addObserver { event in
 TweakRegistry.shared.removeObserver(id)
 ```
 
+Observers registered with `addObserver` are delivered asynchronously on the main actor, including changes made by the web terminal or MCP server. To receive events on a specific dispatch queue instead, use `addObserver(queue: .global()) { event in ... }`; that handler must be `Sendable`.
+
 ## Server usage
 
 Start the embedded server and open the printed URL:
