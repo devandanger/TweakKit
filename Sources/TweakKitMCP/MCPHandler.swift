@@ -8,7 +8,7 @@ import TweakKitCore
 final class MCPHandler {
     static let supportedProtocolVersions = ["2025-11-25", "2025-06-18", "2025-03-26"]
     static let serverName = "TweakKit"
-    static let serverVersion = "0.1.0"
+    static let serverVersion = "0.1.1"
 
     enum ErrorCode {
         static let parseError = -32700

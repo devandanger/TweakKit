@@ -46,4 +46,93 @@ final class TweakRegistryTests: XCTestCase {
         XCTAssertEqual(registry.lastTweak?.source, .web)
         XCTAssertEqual(registry.history.count, startHistoryCount + 1)
     }
+
+    func testConstraintsRejectOutOfRangeAndStepMismatchButAllowBoundaries() {
+        let key = "test.constraints.\(UUID().uuidString)"
+        let tweak = Tweak<Double>(
+            key,
+            defaultValue: 1,
+            constraints: TweakConstraints(min: 0, max: 10, step: 1)
+        )
+
+        assertOutOfRange(tweak.set(-1), min: "0.0", max: "10.0")
+        assertOutOfRange(
+            TweakRegistry.shared.set(key, valueString: "11", source: .web),
+            min: "0.0",
+            max: "10.0"
+        )
+        XCTAssertEqual(tweak.currentValue, 1)
+
+        switch tweak.set(4.5) {
+        case .success:
+            XCTFail("Expected a step mismatch")
+        case .failure(let error):
+            guard case .stepMismatch(step: "1.0")? = error as? TweakError else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        XCTAssertNoThrow(try tweak.set(0).get())
+        XCTAssertEqual(tweak.currentValue, 0)
+        XCTAssertNoThrow(try tweak.set(10).get())
+        XCTAssertEqual(tweak.currentValue, 10)
+    }
+
+    func testObserversDefaultToMainThreadWhenChangedInBackground() {
+        let registry = TweakRegistry.shared
+        let key = "test.observer.main.\(UUID().uuidString)"
+        let tweak = Tweak<Int>(key, defaultValue: 1, registry: registry)
+        let expectation = XCTestExpectation(description: "Observer runs on the main thread")
+        let observerId = registry.addObserver { event in
+            guard event.key == key else {
+                return
+            }
+            XCTAssertTrue(Thread.isMainThread)
+            expectation.fulfill()
+        }
+        defer { registry.removeObserver(observerId) }
+
+        DispatchQueue.global().async {
+            _ = tweak.set(2)
+        }
+
+        wait(for: [expectation], timeout: 1.0)
+    }
+
+    func testTweakValueCanBeReadWhileWrittenFromAnotherThread() {
+        let tweak = Tweak<String>("test.concurrent.\(UUID().uuidString)", defaultValue: "initial")
+        let writes = DispatchGroup()
+        writes.enter()
+
+        DispatchQueue.global().async {
+            defer { writes.leave() }
+            for index in 0..<10_000 {
+                _ = tweak.setFromString(index.isMultiple(of: 2) ? "first" : "second")
+            }
+        }
+
+        while writes.wait(timeout: .now()) == .timedOut {
+            _ = tweak.currentValue
+        }
+        XCTAssertTrue(["first", "second"].contains(tweak.currentValue))
+    }
+
+    private func assertOutOfRange(
+        _ result: Result<Void, Error>,
+        min expectedMin: String,
+        max expectedMax: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        switch result {
+        case .success:
+            XCTFail("Expected an out-of-range error", file: file, line: line)
+        case .failure(let error):
+            guard case let .outOfRange(min, max)? = error as? TweakError else {
+                return XCTFail("Unexpected error: \(error)", file: file, line: line)
+            }
+            XCTAssertEqual(min, expectedMin, file: file, line: line)
+            XCTAssertEqual(max, expectedMax, file: file, line: line)
+        }
+    }
 }
